@@ -55,6 +55,19 @@ mod test {
 
         Ok(())
     }
+
+    #[test]
+    fn test_index_select() -> candle_core::Result<()> {
+        let device = Device::Cpu;
+        let ids = Tensor::new(&[0u32, 2u32, 1u32], &device)?;
+        let t = Tensor::arange(0f32, 12f32, &device)?.reshape((4, 3))?;
+
+        println!("t: {}", t);
+
+        let hs = t.index_select(&ids, 1)?;
+        println!("hs: {}", hs);
+        Ok(())
+    }
 }
 
 fn train() -> candle_core::Result<()> {
@@ -178,9 +191,9 @@ fn train() -> candle_core::Result<()> {
     let train_dataset = dataset::DemoDataset::new(x_train, y_train);
     let val_dataset = dataset::DemoDataset::new(x_val, y_val);
 
-    let mut train_data_loader = dataset::DataLoader::new(Box::new(train_dataset), 2, true);
+    let mut train_data_loader = dataset::DataLoader::new(train_dataset, 2, true);
 
-    let mut val_data_loader = dataset::DataLoader::new(Box::new(val_dataset), 2, true);
+    let mut val_data_loader = dataset::DataLoader::new(val_dataset, 2, true);
 
     // let mut sgd = SGD::new(var_map.all_vars(), 0.01)?;
 

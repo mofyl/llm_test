@@ -1,4 +1,5 @@
 use core::f32;
+use std::{collections::HashMap, fmt::format};
 
 use candle_core::{D, Device, Error, Result, Tensor};
 
@@ -74,12 +75,12 @@ impl SinCosPosEmbedding {
     }
 }
 
-pub struct rope {
+pub struct RoPE {
     sin: Tensor,
     cos: Tensor,
 }
 
-impl rope {
+impl RoPE {
     fn new(seq_len: usize, embedding_dim: usize, device: &Device) -> Result<Self> {
         assert_eq!(embedding_dim % 2, 0, "hidden_dim must be even");
 
@@ -108,26 +109,21 @@ impl rope {
             假设 x 的维度为 [bs , seq_len , embedding_dim]
         */
         let x_dims = x.dims();
-        println!("x_dims {}", x);
         let mut new_dims = x_dims.to_vec();
         new_dims[x_dims.len() - 1] = x_dims[x_dims.len() - 1] / 2;
 
         new_dims.push(2);
 
         let x_reshape = x.reshape(new_dims)?; // [bs , seq_len , embedding_dim / 2 , 2]
-        println!("x_reshape {}", x_reshape);
+
         let x1 = x_reshape.narrow(D::Minus1, 0, 1)?; // [bs , seq_len , embedding_dim / 2 , 1]
         let x2 = x_reshape.narrow(D::Minus1, 1, 1)?; // [bs , seq_len , embedding_dim / 2 , 1]
-        println!("x1 {}", x1);
-        println!("x2 {}", x2);
 
         let x2 = x2.affine(-1.0, 0.0)?;
 
         let rotate_stack_x = Tensor::stack(&[x2, x1], D::Minus1)?; // [bs , seq_len , embedding_dim / 2 , 1 , 2]
-        println!("rotate_stack_x {}", rotate_stack_x);
 
         let x_faltten = rotate_stack_x.flatten(D::Minus(3), D::Minus1)?; // [bs , seq_len , embedding_dim ]
-        println!("x_faltten {}", x_faltten);
 
         let x_sin = x_faltten.broadcast_mul(&self.sin)?;
 
@@ -212,6 +208,35 @@ impl DotProductAttention {
     }
 }
 
+pub struct SharedBuffer {
+    buffer: HashMap<String, (Tensor, RoPE)>,
+}
+
+impl SharedBuffer {
+    pub fn new() -> Self {
+        Self {
+            buffer: HashMap::new(),
+        }
+    }
+
+    pub fn get(&mut self, seq_len: usize, dim: usize, device: &Device) -> Result<&(Tensor, RoPE)> {
+        let key = format!("{}-{}", seq_len, dim);
+        let key_str: &str = key.as_str();
+        if !self.buffer.contains_key(key_str) {
+            let mask = Tensor::tril2(seq_len, candle_core::DType::U32, device)?;
+            let rope = RoPE::new(seq_len, dim, device)?;
+            self.buffer.insert(key.clone(), (mask, rope));
+        }
+
+        let res = self
+            .buffer
+            .get(key_str)
+            .ok_or(Error::Msg("get mask and rope".to_string()))?;
+
+        Ok(res)
+    }
+}
+
 // 输入维度  (bs , seq_len , embedding_dim)
 // 增加多头 (bs , seq_len , nhead , embedding_dim / nhead)  使用  head_dim 代替  embedding_dim / nhead
 // 这里每个head 的数据是独立的每个头 需要处理当前head 全部的 (seq_len , embedding_dim)
@@ -267,84 +292,6 @@ impl MultiHeadAttention {
     pub fn forward(&self, x: &Tensor, mask: bool) -> Result<Tensor> {
         let (bs, seq_len, _) = x.dims3()?;
         // (bs ,n_head ,  seq_len , head_dim)
-        /*
-
-                        这里不能直接 reshape 为 (bs , n_head , seq_len , head_dim)
-
-                        bs = 2, seq_len = 4, n_head = 2, head_dim = 3
-                        embedding_dim = n_head * head_dim = 6
-
-                        比如原始数据为：(bs , seq_len ,embedding_dim )
-                        [
-                            [[0,1,2,3,4,5],    ← batch 0, position 0, 6维向量
-                            [6,7,8,9,10,11],  ← batch 0, position 1
-                            [12,13,14,15,16,17],
-                            [18,19,20,21,22,23]],
-
-                            [[24,25,26,27,28,29],  ← batch 1, position 0
-                            [...],
-                            ...]
-                        ]
-                        reshape 是内存顺序不变，强行切分：(bs , n_head , seq_len , head_dim)
-                        [
-                          [  // batch 0
-                            [  // head 0
-                              [0,1,2],      ← 这是 position 0 的前3个数
-                              [3,4,5],      ← 这是 position 0 的后3个数  ❌ 错了！, 这里应该处理 6,7,8
-                              [6,7,8],      ← 这是 position 1 的前3个数
-                              [9,10,11],    ← 这是 position 1 的后3个数  ❌ 混乱了！
-                            ],
-                            [  // head 1
-                              [12,13,14],   ← 实际是 position 2 的数据  ❌ 完全错位！
-                              ...
-                            ]
-                          ]
-                        ]
-
-                        正确的顺序应该是：
-                        第一步reshape (bs, seq_len, n_head, head_dim)
-                        [
-                  [  // batch 0
-                    [  // seq 0
-                      [0,1,2],      ← head 0 的数据
-                      [3,4,5],      ← head 1 的数据
-                    ],
-                    [  // seq 1
-                      [6,7,8],      ← head 0 的数据
-                      [9,10,11],    ← head 1 的数据
-                    ],
-                    [  // seq 2
-                      [12,13,14],   ← head 0
-                      [15,16,17],   ← head 1
-                    ],
-                    [  // seq 3
-                      [18,19,20],   ← head 0
-                      [21,22,23],   ← head 1
-                    ]
-                  ],
-                  ...
-                ]
-                第二步：transpose(1, 2) - 交换 seq_len 和 n_head 维度
-        [
-          [  // batch 0
-            [  // head 0
-              [0,1,2],      ← seq 0 的 head 0 数据  ✓
-              [6,7,8],      ← seq 1 的 head 0 数据  ✓
-              [12,13,14],   ← seq 2 的 head 0 数据  ✓
-              [18,19,20],   ← seq 3 的 head 0 数据  ✓
-            ],
-            [  // head 1
-              [3,4,5],      ← seq 0 的 head 1 数据  ✓
-              [9,10,11],    ← seq 1 的 head 1 数据  ✓
-              [15,16,17],   ← seq 2 的 head 1 数据  ✓
-              [21,22,23],   ← seq 3 的 head 1 数据  ✓
-            ]
-          ],
-          ... // 每个batch 都是一样的，两个head，每个head 中处理全部 seq 的数据
-        ]
-
-
-                        */
 
         let q = self
             .w_q
@@ -367,6 +314,10 @@ impl MultiHeadAttention {
             .transpose(1, 2)?
             .contiguous()?;
 
+        let rope = RoPE::new(seq_len, self.head_dim, x.device())?;
+        let q = rope.forward(&q)?;
+        let k = rope.forward(&k)?;
+
         let mut atten_score = q.matmul(&k.t()?)?; // (bs , n_head , seq_len , seq_len)
 
         if mask {
@@ -381,6 +332,171 @@ impl MultiHeadAttention {
         let atten_wegiht = softmax.matmul(&v)?; // // (bs , n_head , seq_len , head_dim)
         println!("atten_wegiht {:?}", atten_wegiht);
         // 融合多头
+        let atten_wegiht = atten_wegiht
+            .transpose(1, 2)?
+            .reshape((bs, seq_len, self.out_dim))?;
+
+        self.out_proj.forward(&atten_wegiht)
+    }
+
+    pub fn forward_with_buffer(
+        &self,
+        x: &Tensor,
+        need_mask: bool,
+        buffer: &mut SharedBuffer,
+    ) -> Result<Tensor> {
+        let (bs, seq_len, _) = x.dims3()?;
+        // (bs ,n_head ,  seq_len , head_dim)
+
+        let q = self
+            .w_q
+            .forward(x)?
+            .reshape((bs, seq_len, self.n_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let k = self
+            .w_k
+            .forward(x)?
+            .reshape((bs, seq_len, self.n_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let v = self
+            .w_v
+            .forward(x)?
+            .reshape((bs, seq_len, self.n_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let (mask, rope) = buffer.get(seq_len, self.head_dim, x.device())?;
+
+        let q = rope.forward(&q)?;
+        let k = rope.forward(&k)?;
+
+        let mut atten_score = q.matmul(&k.t()?)?; // (bs , n_head , seq_len , seq_len)
+
+        if need_mask {
+            atten_score = fillmask(mask, &atten_score, f32::NEG_INFINITY)?;
+        }
+
+        let atten_score = atten_score.broadcast_mul(&self.d_sqrt)?; // (bs , n_head , seq_len , seq_len)
+        println!("atten_score {:?}", atten_score);
+        let softmax = ops::softmax(&atten_score, D::Minus1)?; // (bs , n_head , seq_len , seq_len)
+        println!("softmax {:?}", softmax);
+        println!("v {:?}", v);
+        let atten_wegiht = softmax.matmul(&v)?; // // (bs , n_head , seq_len , head_dim)
+        println!("atten_wegiht {:?}", atten_wegiht);
+        // 融合多头
+        let atten_wegiht = atten_wegiht
+            .transpose(1, 2)?
+            .reshape((bs, seq_len, self.out_dim))?;
+
+        self.out_proj.forward(&atten_wegiht)
+    }
+}
+
+pub struct GroupAttention {
+    w_q: Linear,
+    w_k: Linear,
+    w_v: Linear,
+
+    out_proj: Linear,
+
+    n_head: usize, // 表示多少个头
+
+    n_kv_head: usize,  // 表示 kv head 有几个
+    group_size: usize, // 表示 一个 q矩阵 共享几个 kv_head
+
+    head_dim: usize, // 表示每个头的维度
+    out_dim: usize,  // 表示输出的维度
+
+    d_sqrt: Tensor,
+}
+
+impl GroupAttention {
+    pub fn new(
+        vb: VarBuilder,
+        n_head: usize,
+        in_dim: usize,
+        out_dim: usize,
+        device: &Device,
+        n_kv_head: usize,
+    ) -> Result<Self> {
+        assert_eq!(out_dim % n_head, 0, "out_dim must be divisible by n_head");
+        assert_eq!(
+            n_head % n_kv_head,
+            0,
+            "n_head must be divisible by n_kv_head"
+        );
+
+        let head_dim = out_dim / n_head;
+        let w_q = linear_no_bias(in_dim, out_dim, vb.pp("w_q"))?;
+        let w_k = linear_no_bias(in_dim, head_dim * n_kv_head, vb.pp("w_k"))?;
+        let w_v = linear_no_bias(in_dim, head_dim * n_kv_head, vb.pp("w_v"))?;
+
+        let out_proj = linear(out_dim, out_dim, vb.pp("out_proj"))?;
+
+        let group_size = n_head / n_kv_head;
+
+        let d_sqrt = 1.0 / (head_dim as f32).sqrt();
+        let d_sqrt = Tensor::new(d_sqrt, device)?;
+
+        Ok(Self {
+            w_q,
+            w_k,
+            w_v,
+            out_proj,
+            n_head,
+            n_kv_head,
+            group_size,
+            head_dim,
+            out_dim,
+            d_sqrt,
+        })
+    }
+
+    pub fn forward(&self, x: &Tensor, buffer: &mut SharedBuffer) -> Result<Tensor> {
+        let (bs, seq_len, _) = x.dims3()?;
+        let (mask, rope) = buffer.get(seq_len, self.head_dim, x.device())?;
+        // 计算 q,k,v
+        // (bs , nhead , seq_len , head_dim)
+        let q = self
+            .w_q
+            .forward(&x)?
+            .reshape((bs, seq_len, self.n_head, self.head_dim))?
+            .transpose(1, 2)?;
+        // (bs , n_kv_head , seq_len , head_dim)
+        let k = self
+            .w_k
+            .forward(&x)?
+            .reshape((bs, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?;
+        let v = self
+            .w_v
+            .forward(&x)?
+            .reshape((bs, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?;
+        // 给 q,k 加 位置旋转编码
+        let q = rope.forward(&q)?;
+        let k = rope.forward(&k)?;
+        println!("k: {:?}", k);
+        // 共享 k,v
+        let v = v.repeat((1, self.group_size, 1, 1))?; // 这里 repeat 之后 维度 才会和 q 一致
+        let k = k.repeat((1, self.group_size, 1, 1))?; // (bs , n_head , seq_len , head_dim)
+        println!("k: {:?}", k);
+        // q * k^T
+        let atten_score = q.matmul(&k.t()?)?; // (bs , n_head , seq_len , seq_len)
+        // 加 mask
+        let atten_score = fillmask(&mask, &atten_score, f32::NEG_INFINITY)?;
+        // 除以 d_sqrt
+        let atten_score = atten_score.broadcast_mul(&self.d_sqrt)?; //  (bs , n_head , seq_len , seq_len)
+        println!("atten_score: {:?}", atten_score);
+        // 归一化
+        let softmax = ops::softmax(&atten_score, D::Minus1)?;
+        // 加权
+        let atten_wegiht = softmax.matmul(&v)?; // (bs , n_head , seq_len , head_dim)
+        // 融合多头 . 把维度还原回去
         let atten_wegiht = atten_wegiht
             .transpose(1, 2)?
             .reshape((bs, seq_len, self.out_dim))?;
@@ -412,7 +528,7 @@ fn main() -> Result<()> {
 
     let (x, y) = data_loader.next().unwrap()?; // x 维度 2*32
     println!("x {:?}", x);
-    let embedding_dim = 256;
+    let embedding_dim = 64;
 
     let var_map = VarMap::new();
     let vb = VarBuilder::from_varmap(&var_map, candle_core::DType::F32, &device);
@@ -430,16 +546,31 @@ fn main() -> Result<()> {
     // // let attention = attention_layer.forward(&encode)?; // 2 * 32 * 256
     // let attention = attention_layer.forward_with_mash(&encode)?;
     // println!("attention: {:?}", attention);
+
+    let mut buffer = SharedBuffer::new();
+
     let n_head = 4;
-    let attention = MultiHeadAttention::new(
+    let n_kv_head = 2;
+    // let attention = MultiHeadAttention::new(
+    //     vb.pp("attention"),
+    //     n_head,
+    //     embedding_dim,
+    //     embedding_dim,
+    //     &device,
+    // )?;
+
+    // // let encode = attention.forward(&encode, true)?;
+    // let encode = attention.forward_with_buffer(&encode, true, &mut buffer)?;
+
+    let group_attention = GroupAttention::new(
         vb.pp("attention"),
         n_head,
         embedding_dim,
         embedding_dim,
         &device,
+        n_kv_head,
     )?;
-
-    let encode = attention.forward(&encode, true)?;
+    let encode = group_attention.forward(&encode, &mut buffer)?;
 
     println!("encode forward : {:?}", encode);
     Ok(())

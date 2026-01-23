@@ -1,7 +1,7 @@
 use core::f32;
 use std::{collections::HashMap, fmt::format};
 
-use candle_core::{D, Device, Error, Result, Tensor};
+use candle_core::{D, Device, Error, IndexOp, Result, Tensor};
 
 use candle_nn::{
     Linear, Module, VarBuilder, VarMap, embedding, linear, linear_no_bias, ops, seq, var_builder,
@@ -129,6 +129,37 @@ impl RoPE {
 
         x_cos.add(&x_sin)
     }
+
+    fn apply(&self, x: &Tensor, pos_idx: usize) -> Result<Tensor> {
+        let (_, _, seq_len, head_dim) = x.dims4()?;
+
+        let cos = self.cos.narrow(0, pos_idx, seq_len)?;
+        let sin = self.sin.narrow(0, pos_idx, seq_len)?;
+
+        let x_cos = x.broadcast_mul(&cos)?;
+
+        let x_dims = x.dims();
+        let mut dim_vec = x_dims.to_vec();
+        dim_vec[x_dims.len() - 1] = x_dims[x_dims.len() - 1] / 2;
+
+        dim_vec.push(2); // (bs , seq_len , embedding_dim / 2 , 2)
+
+        let x_reshape = x.reshape(dim_vec)?;
+
+        // let half_dim = head_dim / 2;
+
+        let x1 = x_reshape.narrow(D::Minus1, 0, 1)?; // (bs , seq_len , embedding_dim / 2 , 1)
+        let x2 = x_reshape.narrow(D::Minus1, 1, 1)?; // (bs , seq_len , embedding_dim / 2 , 1)
+
+        let x2 = x2.affine(-1.0, 0.0)?;
+
+        let rotate_stack_x = Tensor::stack(&[&x2, &x1], D::Minus1)?; // (bs , seq_len , embedding_dim / 2 , 1 ,2)
+        let x_flatten = rotate_stack_x.flatten(D::Minus(3), D::Minus1)?;
+
+        let x_sin = x_flatten.broadcast_mul(&sin)?;
+
+        x_cos.add(&x_sin)
+    }
 }
 
 pub struct DotProductAttention {
@@ -140,6 +171,17 @@ pub struct DotProductAttention {
 }
 
 pub fn fillmask(mask: &Tensor, on_true: &Tensor, on_false: f32) -> Result<Tensor> {
+    let (mask_seq_len, _) = mask.dims2()?;
+
+    let (_, _, seq_len, _) = on_true.dims4()?;
+
+    assert!(
+        mask_seq_len >= seq_len,
+        "mask seq len need more than seq len"
+    );
+
+    let mask = mask.i((..seq_len, ..seq_len))?;
+
     let on_true_shape = on_true.shape();
 
     let mask = mask.broadcast_as(on_true_shape)?;
@@ -505,6 +547,177 @@ impl GroupAttention {
     }
 }
 
+pub struct GroupAttentionWithCache {
+    w_q: Linear,
+    w_v: Linear,
+    w_k: Linear,
+
+    out_proj: Linear,
+
+    n_head: usize,
+
+    n_kv_head: usize,
+    group_size: usize,
+
+    head_dim: usize,
+    in_dim: usize,
+    out_dim: usize,
+
+    d_sqrt: Tensor,
+
+    cache_k: Option<Tensor>,
+    cache_v: Option<Tensor>,
+
+    max_content: usize,
+}
+
+impl GroupAttentionWithCache {
+    pub fn new(
+        vb: VarBuilder,
+        in_dim: usize,
+        n_head: usize,
+        n_kv_head: usize,
+        out_dim: usize,
+        device: &Device,
+        max_content: usize,
+    ) -> Result<Self> {
+        let head_dim = out_dim / n_head;
+
+        let w_k = linear_no_bias(in_dim, head_dim * n_kv_head, vb.pp("w_k"))?;
+        let w_v = linear_no_bias(in_dim, head_dim * n_kv_head, vb.pp("w_v"))?;
+        let w_q = linear_no_bias(in_dim, out_dim, vb.pp("w_q"))?;
+
+        let out_proj = linear_no_bias(out_dim, out_dim, vb.pp("out_proj"))?;
+
+        let group_size = n_head / n_kv_head;
+
+        let d_sqrt = 1.0 / (head_dim as f32).sqrt();
+        let d_sqrt = Tensor::new(d_sqrt, device)?;
+
+        Ok(Self {
+            w_q,
+            w_v,
+            w_k,
+            out_proj,
+            n_head,
+            n_kv_head,
+            group_size,
+            head_dim,
+            in_dim,
+            out_dim,
+            d_sqrt,
+            cache_k: None,
+            cache_v: None,
+            max_content,
+        })
+    }
+
+    pub fn forward(
+        &mut self,
+        x: &Tensor,
+        buf: &mut SharedBuffer,
+        pos_idx: usize,
+        need_cache: bool,
+    ) -> Result<Tensor> {
+        let (bs, seq_len, _) = x.dims3()?;
+
+        // 计算 q ，k ,v
+        let mut q = self
+            .w_q
+            .forward(x)?
+            .reshape((bs, seq_len, self.n_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let mut k = self
+            .w_k
+            .forward(x)?
+            .reshape((bs, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let mut v = self
+            .w_v
+            .forward(x)?
+            .reshape((bs, seq_len, self.n_kv_head, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        // k , v 添加 rope
+        let (mask, rope) = buf.get(self.max_content, self.head_dim, x.device())?;
+        if need_cache {
+            k = rope.apply(&k, pos_idx)?;
+            q = rope.apply(&q, pos_idx)?;
+
+            if self.cache_k.is_none() {
+                self.cache_k = Some(k.clone());
+                self.cache_v = Some(v.clone());
+            } else {
+                if let Some(_cache_k) = &self.cache_k {
+                    k = Tensor::cat(&[_cache_k, &k], D::Minus2)?;
+                    self.cache_k = Some(k.clone());
+                }
+                if let Some(_cache_v) = &self.cache_v {
+                    v = Tensor::cat(&[_cache_v, &v], D::Minus2)?;
+                    self.cache_v = Some(v.clone());
+                }
+            }
+        } else {
+            k = rope.forward(&k)?;
+            q = rope.forward(&q)?;
+        }
+        println!("k : {:?}", k);
+        println!("v : {:?}", v);
+
+        // 由于 k , v 的 维度不一致，所以这里要 repeat 一下
+        let k = k.repeat((1, self.group_size, 1, 1))?;
+        let v = v.repeat((1, self.group_size, 1, 1))?;
+
+        let mut score = q.matmul(&k.t()?)?;
+
+        if seq_len != 1 {
+            // 加掩码
+            score = fillmask(&mask, &score, f32::NEG_INFINITY)?;
+        }
+        println!("mask score {:?}", score);
+        // 除以 d_sqrt
+        let atten_score = score.broadcast_mul(&self.d_sqrt)?;
+
+        // softmax
+        let atten_weight = ops::softmax(&atten_score, D::Minus1)?;
+        println!("atten_weight {:?}", atten_weight);
+        println!("v {:?}", v);
+
+        //  加权
+        let atten_weight = atten_weight.matmul(&v)?;
+
+        // 融合权重
+        let atten_wegiht = atten_weight
+            .transpose(1, 2)?
+            .reshape((bs, seq_len, self.out_dim))?;
+
+        self.out_proj.forward(&atten_wegiht)
+    }
+}
+
+#[cfg(test)]
+mod test {
+
+    use super::*;
+    #[test]
+    fn test_tensor() -> Result<()> {
+        let device = Device::metal_if_available(0)?;
+
+        let tensor = Tensor::from_vec(vec![1.0 as f32, 2.0, 3.0], (1, 3), &device)?;
+
+        println!("{}", tensor);
+
+        let broadcast = tensor.broadcast_as((1, 4, 3, 3))?;
+
+        println!("{}", broadcast);
+
+        Ok(())
+    }
+}
+
 fn main() -> Result<()> {
     // let file_content = file::get_mnbvc_file("src/assets/mnbvc.jsonl");
     // println!("file_content: {}", file_content);
@@ -562,16 +775,50 @@ fn main() -> Result<()> {
     // // let encode = attention.forward(&encode, true)?;
     // let encode = attention.forward_with_buffer(&encode, true, &mut buffer)?;
 
-    let group_attention = GroupAttention::new(
+    // let group_attention = GroupAttention::new(
+    //     vb.pp("attention"),
+    //     n_head,
+    //     embedding_dim,
+    //     embedding_dim,
+    //     &device,
+    //     n_kv_head,
+    // )?;
+    // let encode = group_attention.forward(&encode, &mut buffer)?;
+
+    let mut group_attention_cache = GroupAttentionWithCache::new(
         vb.pp("attention"),
-        n_head,
         embedding_dim,
+        n_head,
+        n_kv_head,
         embedding_dim,
         &device,
-        n_kv_head,
+        seq_len,
     )?;
-    let encode = group_attention.forward(&encode, &mut buffer)?;
 
+    let encode = group_attention_cache.forward(&encode, &mut buffer, 0, false)?;
     println!("encode forward : {:?}", encode);
+
+    // 推理过程
+    let train_token = tokenizer
+        .encode("你好可爱呀", true)
+        .map_err(|e| Error::Msg((format!("tokenizer encode {}", e))))?;
+    let train_token_ids = train_token.get_ids();
+    println!("train_token_ids {}", train_token_ids.len());
+    let train_tensor = Tensor::new(train_token_ids, &device)?;
+    let train_tensor = train_tensor.unsqueeze(0)?;
+
+    let train_encode = embedding.forward(&train_tensor)?;
+    println!("train_encode : {:?}", train_encode); // 1,3,64
+    let encode = group_attention_cache.forward(&train_encode, &mut buffer, 0, true)?;
+    println!("train encode {:?}", encode);
+
+    let pos_idx = train_token_ids.len();
+    let train_tensor = Tensor::new(3589 as u32, &device)?;
+    let train_tensor = train_tensor.unsqueeze(0)?.unsqueeze(0)?;
+
+    let train_encode = embedding.forward(&train_tensor)?;
+    let encode = group_attention_cache.forward(&train_encode, &mut buffer, pos_idx, true)?;
+    println!("train2 encode {:?}", encode);
+
     Ok(())
 }
